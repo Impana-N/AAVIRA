@@ -1,24 +1,20 @@
 import { Router } from 'express';
-import { config, paymentMode } from '../config.js';
+import { config, checkoutSecret, paymentMode } from '../config.js';
+import type { Db } from '../db/index.js';
 import type { GuestMessageRow, WeddingEventRow, WeddingRow } from '../db/types.js';
-import { badRequest, conflict, handler, notFoundError, parse } from '../lib/http.js';
+import { badRequest, handler, notFoundError, parse } from '../lib/http.js';
 import { rateLimit } from '../lib/rate-limit.js';
-import { randomToken } from '../lib/security.js';
+import { randomToken, verifyCheckoutSignature } from '../lib/security.js';
 import { newId, nowIso } from '../lib/util.js';
-import {
-  contributionCheckoutSchema,
-  guestMessageSchema,
-  paymentVerifySchema,
-} from '../lib/validate.js';
+import { contributionCheckoutSchema, guestMessageSchema, paymentVerifySchema } from '../lib/validate.js';
+import { recordAudit } from '../services/audit.js';
 import {
   createContributionCheckout,
   receiptView,
   settleContributionPayment,
 } from '../services/contributions.js';
-import { recordAudit } from '../services/audit.js';
 import { simulateSandboxPayment } from '../services/payments.js';
 import {
-  findWeddingBySlug,
   listWishlist,
   serializeEvent,
   serializeMessage,
@@ -28,8 +24,12 @@ import {
 
 export const publicRouter = Router();
 
-function publicWedding(db: Parameters<typeof findWeddingBySlug>[0], slug: string): WeddingRow {
-  const wedding = findWeddingBySlug(db, slug);
+function weddingBySlug(db: Db, slug: string): WeddingRow | undefined {
+  return db.prepare('SELECT * FROM weddings WHERE slug = ?').get(slug) as WeddingRow | undefined;
+}
+
+function publicWedding(db: Db, slug: string): WeddingRow {
+  const wedding = weddingBySlug(db, slug);
   if (!wedding || wedding.visibility === 'private') {
     throw notFoundError('We could not find that wedding page. It may have been made private.');
   }
@@ -55,28 +55,17 @@ publicRouter.get(
           .all(wedding.id) as GuestMessageRow[])
       : [];
 
-    const contributors = db
-      .prepare(
-        `SELECT COUNT(DISTINCT LOWER(guest_email)) AS c FROM contributions
-         WHERE wedding_id = ? AND status = 'verified' AND is_anonymous = 0`,
-      )
-      .get(wedding.id) as { c: number };
-
     res.json({
       wedding: serializeWedding(wedding),
-      wishlist: listWishlist(db, wedding.id, false),
+      wishlist: listWishlist(db, wedding.id, isOwner),
       events: events.map(serializeEvent),
       messages: messages.map((row) => ({
         ...serializeMessage(row),
         guestName: row.is_anonymous ? 'A well-wisher' : row.guest_name,
       })),
-      totals: {
-        ...weddingTotals(db, wedding.id),
-        contributors: contributors.c,
-      },
+      totals: weddingTotals(db, wedding.id),
       paymentMode: paymentMode(),
       isOwner,
-      currency: wedding.currency,
     });
   }),
 );
@@ -86,48 +75,40 @@ publicRouter.post(
   rateLimit({ windowMs: 60 * 1000, max: 120 }),
   handler(async (req, res) => {
     const db = req.db;
-    const wedding = findWeddingBySlug(db, String(req.params.slug));
+    const wedding = weddingBySlug(db, String(req.params.slug));
     if (!wedding) {
       res.status(204).end();
       return;
     }
 
-    const visitor = req.cookies?.[config.session.csrfCookie]
-      ? `s_${req.cookies[config.session.csrfCookie].slice(0, 24)}`
-      : `a_${randomToken(8)}`;
-    const recent = db
-      .prepare(
-        "SELECT id FROM page_views WHERE wedding_id = ? AND visitor_key = ? AND created_at > datetime('now', '-30 minutes')",
-      )
-      .get(wedding.id, visitor);
+    const visitor = `v_${randomToken(8)}`;
+    db.prepare(
+      'INSERT INTO page_views (id, wedding_id, visitor_key, referrer, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      newId('pvw'),
+      wedding.id,
+      visitor,
+      typeof (req.body as { referrer?: unknown })?.referrer === 'string'
+        ? String((req.body as { referrer: string }).referrer).slice(0, 300)
+        : null,
+      (req.get('user-agent') ?? '').slice(0, 200),
+      nowIso(),
+    );
 
-    if (!recent) {
-      db.prepare(
-        'INSERT INTO page_views (id, wedding_id, visitor_key, referrer, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(
-        newId('pvw'),
-        wedding.id,
-        visitor,
-        typeof req.body?.referrer === 'string' ? req.body.referrer.slice(0, 300) : null,
-        (req.get('user-agent') ?? '').slice(0, 200),
-        nowIso(),
-      );
-    }
-
-    res.json({ tracked: !recent });
+    res.json({ tracked: true });
   }),
 );
 
 publicRouter.post(
   '/weddings/:slug/messages',
-  rateLimit({ windowMs: 10 * 60 * 1000, max: 8, message: 'Please wait a moment before posting another wish.' }),
+  rateLimit({ windowMs: 10 * 60 * 1000, max: 8 }),
   handler(async (req, res) => {
     const db = req.db;
     const wedding = publicWedding(db, String(req.params.slug));
     const input = parse(guestMessageSchema, req.body);
 
     if (!wedding.show_guestbook) {
-      throw badRequest('The guestbook is closed for this wedding.', 'guestbook_closed');
+      throw badRequest('The guestbook is closed for this wedding.');
     }
 
     const id = newId('msg');
@@ -165,15 +146,13 @@ publicRouter.post(
 
 publicRouter.post(
   '/weddings/:slug/contributions',
-  rateLimit({ windowMs: 10 * 60 * 1000, max: 20, message: 'Too many attempts. Please try again shortly.' }),
+  rateLimit({ windowMs: 10 * 60 * 1000, max: 20 }),
   handler(async (req, res) => {
     const db = req.db;
     const wedding = publicWedding(db, String(req.params.slug));
     const input = parse(contributionCheckoutSchema, req.body);
 
-    const item = db
-      .prepare('SELECT * FROM wishlist_items WHERE id = ? AND wedding_id = ?')
-      .get(input.itemId, wedding.id);
+    const item = db.prepare('SELECT * FROM wishlist_items WHERE id = ? AND wedding_id = ?').get(input.itemId, wedding.id);
     if (!item) throw notFoundError('That wish is not part of this wedding.');
 
     const checkout = await createContributionCheckout(db, {
@@ -195,41 +174,37 @@ publicRouter.post(
         currency: checkout.order.currency,
         keyId: checkout.order.keyId,
       },
-      // Sandbox mode returns a signed payload so the same verification endpoint
-      // can be exercised without a live gateway account.
-      sandboxPayment:
-        checkout.order.provider === 'sandbox' ? simulateSandboxPayment(checkout.order.providerOrderId) : null,
+      // Sandbox mode hands back a signed payload so the exact same verification
+      // endpoint can be exercised without a live gateway account.
+      sandboxPayment: checkout.order.provider === 'sandbox' ? simulateSandboxPayment(checkout.order.providerOrderId) : null,
     });
   }),
 );
 
 publicRouter.post(
   '/payments/verify',
-  rateLimit({ windowMs: 10 * 60 * 1000, max: 40 }),
+  rateLimit({ windowMs: 10 * 60 * 1000, max: 60 }),
   handler(async (req, res) => {
     const db = req.db;
     const input = parse(paymentVerifySchema, req.body);
 
     const contribution = db
       .prepare('SELECT * FROM contributions WHERE id = ?')
-      .get(input.contributionId) as { id: string; status: string } | undefined;
+      .get(input.contributionId) as { id: string; status: string; receipt_code: string } | undefined;
     if (!contribution) throw notFoundError('That contribution could not be found.');
 
     if (contribution.status === 'verified') {
-      const existing = db
-        .prepare('SELECT receipt_code FROM contributions WHERE id = ?')
-        .get(input.contributionId) as { receipt_code: string };
-      res.json({ verified: true, alreadyVerified: true, receipt: receiptView(db, existing.receipt_code) });
+      res.json({ verified: true, alreadyVerified: true, receipt: receiptView(db, contribution.receipt_code) });
       return;
     }
 
     // Never trust the client: the signature must match our own secret.
-    const { verifyCheckoutSignature } = await import('../lib/security.js');
-    const valid = verifyCheckoutSignature(
-      input.razorpayOrderId,
-      input.razorpayPaymentId,
-      input.razorpaySignature,
-    );
+    const valid = verifyCheckoutSignature({
+      orderId: input.razorpayOrderId,
+      paymentId: input.razorpayPaymentId,
+      signature: input.razorpaySignature,
+      secret: checkoutSecret(),
+    });
 
     if (!valid) {
       recordAudit(db, {
@@ -240,8 +215,7 @@ publicRouter.post(
         metadata: { providerPaymentId: input.razorpayPaymentId },
       });
       res.status(400).json({
-        error: 'payment_not_verified',
-        message: 'We could not verify that payment. No contribution has been recorded.',
+        error: { code: 'payment_not_verified', message: 'We could not verify that payment. No contribution was recorded.' },
       });
       return;
     }
@@ -264,7 +238,7 @@ publicRouter.post(
 
 publicRouter.post(
   '/payments/sandbox/complete',
-  rateLimit({ windowMs: 10 * 60 * 1000, max: 40 }),
+  rateLimit({ windowMs: 10 * 60 * 1000, max: 60 }),
   handler(async (req, res) => {
     const orderId = String((req.body as { orderId?: string })?.orderId ?? '');
     if (!orderId) throw badRequest('An order reference is required.');
@@ -286,15 +260,35 @@ publicRouter.get(
   }),
 );
 
+publicRouter.post(
+  '/messages/:id/report',
+  rateLimit({ windowMs: 10 * 60 * 1000, max: 10 }),
+  handler(async (req, res) => {
+    const db = req.db;
+    const message = db.prepare('SELECT * FROM guest_messages WHERE id = ?').get(String(req.params.id)) as
+      | GuestMessageRow
+      | undefined;
+    if (!message) throw notFoundError('That message no longer exists.');
+
+    recordAudit(db, {
+      action: 'content.reported',
+      entityType: 'guest_message',
+      entityId: message.id,
+      ip: req.ip,
+      metadata: { weddingId: message.wedding_id, reason: String((req.body as { reason?: string })?.reason ?? '').slice(0, 300) },
+    });
+
+    res.json({ ok: true, message: 'Thank you. Our team will review this message.' });
+  }),
+);
+
 publicRouter.get(
   '/stats',
   handler(async (req, res) => {
     const db = req.db;
     const weddings = (db.prepare('SELECT COUNT(*) AS c FROM weddings').get() as { c: number }).c;
     const raised = (
-      db.prepare("SELECT COALESCE(SUM(amount), 0) AS c FROM contributions WHERE status = 'verified'").get() as {
-        c: number;
-      }
+      db.prepare("SELECT COALESCE(SUM(amount), 0) AS c FROM contributions WHERE status = 'verified'").get() as { c: number }
     ).c;
     const contributions = (
       db.prepare("SELECT COUNT(*) AS c FROM contributions WHERE status = 'verified'").get() as { c: number }
@@ -310,8 +304,7 @@ publicRouter.get(
       raised,
       paymentMode: paymentMode(),
       currency: 'INR',
+      appUrl: config.appUrl,
     });
   }),
 );
-
-export { conflict };
