@@ -235,6 +235,32 @@ CREATE INDEX IF NOT EXISTS idx_views_wedding ON page_views(wedding_id);
 CREATE INDEX IF NOT EXISTS idx_views_visitor ON page_views(wedding_id, visitor_key, created_at);
 `,
   },
+  {
+    id: '002_media_blobs_and_support',
+    sql: `
+CREATE TABLE IF NOT EXISTS media_blobs (
+  id          TEXT PRIMARY KEY,
+  mime        TEXT NOT NULL,
+  bytes       BLOB NOT NULL,
+  size        INTEGER NOT NULL,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id          TEXT PRIMARY KEY,
+  user_id     TEXT REFERENCES users(id) ON DELETE SET NULL,
+  name        TEXT NOT NULL,
+  email       TEXT NOT NULL,
+  subject     TEXT NOT NULL,
+  message     TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','resolved')),
+  priority    TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low','normal','high')),
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_support_status ON support_tickets(status);
+`,
+  },
 ];
 
 export function migrate(db: Db): void {
