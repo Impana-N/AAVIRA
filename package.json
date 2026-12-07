@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "AAVIRA — digital wedding gifting & celebration platform",
+  "description": "AAVIRA \u2014 digital wedding gifting & celebration platform",
   "engines": {
     "node": ">=20.19"
   },
@@ -38,7 +38,7 @@
     "@types/cookie-parser": "^1.4.8",
     "@types/express": "^5.0.0",
     "@types/multer": "^2.0.0",
-    "@types/node": "^20.17.10",
+    "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@types/supertest": "^6.0.2",
