@@ -12,7 +12,7 @@ interface EmailInput {
  * logged (development) so flows stay testable without an external service.
  */
 export async function sendEmail(input: EmailInput): Promise<{ delivered: boolean; reason?: string }> {
-  if (!config.email.apiKey) {
+  if (!config.email.resendKey) {
     console.info('[email:dry-run]', { to: input.to, subject: input.subject });
     return { delivered: false, reason: 'email_provider_not_configured' };
   }
@@ -21,7 +21,7 @@ export async function sendEmail(input: EmailInput): Promise<{ delivered: boolean
     const response = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${config.email.apiKey}`,
+        Authorization: `Bearer ${config.email.resendKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
